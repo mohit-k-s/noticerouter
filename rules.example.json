@@ -1,0 +1,39 @@
+{
+  "owners": [
+    {
+      "name": "Platform production services",
+      "jira_project_key": "PLATFORM",
+      "jira_assignee_id": "replace-with-platform-owner-jira-account-id",
+      "labels": ["owner-platform", "production"],
+      "services": ["EKS", "RDS"],
+      "account_ids": ["111111111111"],
+      "priority_boost": 10
+    }
+  ],
+  "rules": [
+    {
+      "name": "DevOps action-required lifecycle notices",
+      "enabled": true,
+      "jira_project_key": "DEVOPS",
+      "jira_issue_type": "Task",
+      "jira_assignee_id": "replace-with-devops-lead-jira-account-id",
+      "labels": ["aws-health", "aws-action-required"],
+      "services": ["EC2", "EKS", "RDS", "LAMBDA", "ELASTICACHE", "OPENSEARCH"],
+      "categories": ["accountNotification", "scheduledChange"],
+      "actionability": ["ACTION_REQUIRED"],
+      "regions": ["us-east-1", "us-west-2"],
+      "account_ids": [],
+      "keywords": [
+        "end of support",
+        "end of life",
+        "deprecated",
+        "deprecation",
+        "retirement",
+        "upgrade required",
+        "certificate",
+        "tls"
+      ],
+      "max_days_until_start": 180
+    }
+  ]
+}
