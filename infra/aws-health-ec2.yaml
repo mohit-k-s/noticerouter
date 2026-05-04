@@ -1,0 +1,247 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: EventBridge, SQS, and EC2 worker for AWS Health events consumed by NoticeRouter.
+
+Parameters:
+  QueueName:
+    Type: String
+    Default: noticerouter-aws-health-events
+  EventRuleName:
+    Type: String
+    Default: noticerouter-aws-health-events
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the NoticeRouter EC2 worker.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet for the NoticeRouter EC2 worker. Use a subnet with outbound internet/NAT access.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+    Description: EC2 instance size for the worker.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  SourceArchiveUrl:
+    Type: String
+    Default: https://github.com/mohit-k-s/noticerouter/archive/refs/heads/main.zip
+    Description: HTTPS URL to a NoticeRouter source zip. Override to pin a commit or use a fork.
+  RulesJson:
+    Type: String
+    NoEcho: true
+    Description: Contents of rules.local.json.
+  JiraBaseUrl:
+    Type: String
+    Description: Jira Cloud base URL, for example https://your-company.atlassian.net.
+  JiraEmail:
+    Type: String
+    Description: Jira account email.
+  JiraApiToken:
+    Type: String
+    NoEcho: true
+    Description: Jira API token.
+  DryRun:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Run without creating Jira issues.
+
+Resources:
+  HealthEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${QueueName}-dlq"
+      MessageRetentionPeriod: 1209600
+
+  HealthEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Ref QueueName
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt HealthEventsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  HealthEventsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Ref EventRuleName
+      Description: Send AWS Health events to the NoticeRouter queue.
+      EventPattern:
+        source:
+          - aws.health
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt HealthEventsQueue.Arn
+          Id: NoticeRouterHealthEventsQueue
+
+  HealthEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref HealthEventsQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowEventBridgeToSendHealthEvents
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt HealthEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt HealthEventsRule.Arn
+
+  NoticeRouterSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: NoticeRouter worker security group with no inbound access.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  NoticeRouterInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: NoticeRouterQueueAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt HealthEventsQueue.Arn
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref NoticeRouterJiraSecret
+
+  NoticeRouterJiraSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/jira"
+      Description: Jira credentials for the NoticeRouter worker.
+      SecretString: !Sub |
+        {
+          "JIRA_BASE_URL": "${JiraBaseUrl}",
+          "JIRA_EMAIL": "${JiraEmail}",
+          "JIRA_API_TOKEN": "${JiraApiToken}"
+        }
+
+  NoticeRouterInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref NoticeRouterInstanceRole
+
+  NoticeRouterInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref NoticeRouterInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref NoticeRouterSecurityGroup
+      Tags:
+        - Key: Name
+          Value: noticerouter-worker
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+
+          dnf install -y python3 python3-pip unzip curl awscli
+          python3 -m pip install --upgrade boto3
+
+          mkdir -p /opt/noticerouter
+          curl -fsSL "${SourceArchiveUrl}" -o /tmp/noticerouter.zip
+          unzip -q /tmp/noticerouter.zip -d /tmp/noticerouter-src
+
+          APP_SOURCE="$(find /tmp/noticerouter-src -maxdepth 2 -type d -name aws_jira_router -print -quit)"
+          if [ -z "$APP_SOURCE" ]; then
+            echo "Could not find aws_jira_router package in source archive" >&2
+            exit 1
+          fi
+          APP_ROOT="$(dirname "$APP_SOURCE")"
+          cp -R "$APP_ROOT"/. /opt/noticerouter/
+
+          cat > /opt/noticerouter/rules.local.json <<'RULES'
+          ${RulesJson}
+          RULES
+
+          aws secretsmanager get-secret-value --secret-id "${NoticeRouterJiraSecret}" --region "${AWS::Region}" --query SecretString --output text > /etc/noticerouter.secret.json
+          python3 - <<'PY'
+          import json
+
+          with open("/etc/noticerouter.secret.json", encoding="utf-8") as secret_file:
+              secret = json.load(secret_file)
+
+          with open("/etc/noticerouter.env", "w", encoding="utf-8") as env_file:
+              for key in ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+                  env_file.write(f"{key}={secret[key]}\n")
+          PY
+          rm -f /etc/noticerouter.secret.json
+          chmod 600 /etc/noticerouter.env
+
+          DRY_RUN_ARGS=""
+          if [ "${DryRun}" = "true" ]; then
+            DRY_RUN_ARGS="--dry-run"
+          fi
+
+          cat > /etc/systemd/system/noticerouter-worker.service <<SERVICE
+          [Unit]
+          Description=NoticeRouter AWS Health SQS worker
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/opt/noticerouter
+          EnvironmentFile=/etc/noticerouter.env
+          ExecStart=/usr/bin/python3 -m aws_jira_router.worker --rules /opt/noticerouter/rules.local.json --db /opt/noticerouter/router.sqlite --queue-url "${HealthEventsQueue}" --region "${AWS::Region}" $DRY_RUN_ARGS
+          Restart=always
+          RestartSec=10
+          User=root
+
+          [Install]
+          WantedBy=multi-user.target
+          SERVICE
+
+          systemctl daemon-reload
+          systemctl enable --now noticerouter-worker
+
+Outputs:
+  QueueUrl:
+    Description: SQS queue URL for the NoticeRouter worker.
+    Value: !Ref HealthEventsQueue
+  QueueArn:
+    Description: SQS queue ARN.
+    Value: !GetAtt HealthEventsQueue.Arn
+  DeadLetterQueueUrl:
+    Description: SQS dead-letter queue URL.
+    Value: !Ref HealthEventsDeadLetterQueue
+  InstanceId:
+    Description: EC2 instance running the NoticeRouter worker.
+    Value: !Ref NoticeRouterInstance
