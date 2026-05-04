@@ -172,8 +172,11 @@ Resources:
           #!/bin/bash
           set -euxo pipefail
 
-          dnf install -y python3 python3-pip unzip curl awscli
-          python3 -m pip install --upgrade boto3
+          dnf install -y python3.11 python3.11-pip unzip curl awscli
+          python3.11 -m pip install --upgrade uv
+          ln -sf "$(command -v uv)" /usr/local/bin/uv
+          python3.11 --version
+          /usr/local/bin/uv --version
 
           mkdir -p /opt/noticerouter
           curl -fsSL "${SourceArchiveUrl}" -o /tmp/noticerouter.zip
@@ -186,13 +189,15 @@ Resources:
           fi
           APP_ROOT="$(dirname "$APP_SOURCE")"
           cp -R "$APP_ROOT"/. /opt/noticerouter/
+          cd /opt/noticerouter
+          /usr/local/bin/uv sync --locked
 
           cat > /opt/noticerouter/rules.local.json <<'RULES'
           ${RulesJson}
           RULES
 
           aws secretsmanager get-secret-value --secret-id "${NoticeRouterJiraSecret}" --region "${AWS::Region}" --query SecretString --output text > /etc/noticerouter.secret.json
-          python3 - <<'PY'
+          python3.11 - <<'PY'
           import json
 
           with open("/etc/noticerouter.secret.json", encoding="utf-8") as secret_file:
@@ -220,7 +225,7 @@ Resources:
           Type=simple
           WorkingDirectory=/opt/noticerouter
           EnvironmentFile=/etc/noticerouter.env
-          ExecStart=/usr/bin/python3 -m aws_jira_router.worker --rules /opt/noticerouter/rules.local.json --db /opt/noticerouter/router.sqlite --queue-url "${HealthEventsQueue}" --region "${AWS::Region}" $DRY_RUN_ARGS
+          ExecStart=/usr/local/bin/uv run --locked python -m aws_jira_router.worker --rules /opt/noticerouter/rules.local.json --db /opt/noticerouter/router.sqlite --queue-url "${HealthEventsQueue}" --region "${AWS::Region}" $DRY_RUN_ARGS
           Restart=always
           RestartSec=10
           User=root

@@ -50,6 +50,12 @@ The goal is not another notifier. The goal is fewer dropped notices.
 
 ## Configuration
 
+Install dependencies with uv:
+
+```sh
+uv sync
+```
+
 Create a local rules file:
 
 ```sh
@@ -99,7 +105,7 @@ Example shape:
 Use the simulator before creating Jira issues:
 
 ```sh
-python3 -m aws_jira_router.sample_event | python3 -m aws_jira_router.simulate \
+uv run python -m aws_jira_router.sample_event | uv run python -m aws_jira_router.simulate \
   --rules rules.local.json
 ```
 
@@ -130,7 +136,7 @@ export JIRA_API_TOKEN="your-token"
 Run the local webhook server:
 
 ```sh
-python3 -m aws_jira_router.server \
+uv run python -m aws_jira_router.server \
   --rules rules.local.json \
   --db router.sqlite \
   --port 8080
@@ -139,7 +145,7 @@ python3 -m aws_jira_router.server \
 Dry-run without Jira credentials:
 
 ```sh
-python3 -m aws_jira_router.server \
+uv run python -m aws_jira_router.server \
   --rules rules.local.json \
   --db router.sqlite \
   --port 8080 \
@@ -149,7 +155,7 @@ python3 -m aws_jira_router.server \
 Send a sample event:
 
 ```sh
-python3 -m aws_jira_router.sample_event | curl -sS \
+uv run python -m aws_jira_router.sample_event | curl -sS \
   -X POST http://localhost:8080/events \
   -H 'content-type: application/json' \
   --data-binary @-
@@ -159,7 +165,8 @@ python3 -m aws_jira_router.sample_event | curl -sS \
 
 The production path is EventBridge to SQS to an EC2 worker. The included
 CloudFormation template creates the queue, EventBridge rule, EC2 instance, IAM
-role, security group, Secrets Manager secret, and systemd worker service.
+role, security group, Secrets Manager secret, uv environment, and systemd worker
+service.
 
 By default, the EC2 instance downloads the public GitHub repo:
 
@@ -186,7 +193,10 @@ aws cloudformation deploy \
     JiraApiToken="$JIRA_API_TOKEN"
 ```
 
-The subnet must allow outbound access to AWS APIs, Jira, and GitHub.
+At boot, the instance installs Python 3.11 with `dnf`, installs `uv` with
+`pip`, downloads the repo from GitHub, and runs `uv sync --locked`. The subnet
+must allow outbound access to AWS APIs, Jira, GitHub, Amazon Linux package
+repositories, and PyPI.
 The EC2 security group has no inbound rules. Use SSM Session Manager for access.
 
 Check the worker:
@@ -201,7 +211,7 @@ sudo journalctl -u noticerouter-worker -f
 If you already have an SQS queue receiving AWS Health events, run:
 
 ```sh
-python3 -m aws_jira_router.worker \
+uv run python -m aws_jira_router.worker \
   --rules rules.local.json \
   --db router.sqlite \
   --queue-url "https://sqs.us-east-1.amazonaws.com/123456789012/noticerouter-aws-health-events"
@@ -226,5 +236,5 @@ of creating duplicates.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests
+uv run python -m unittest discover -s tests
 ```
